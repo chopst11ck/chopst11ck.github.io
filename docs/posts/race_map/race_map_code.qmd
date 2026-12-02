@@ -1,0 +1,246 @@
+---
+title: "the map code"
+format: html
+---
+
+```{r}
+#| echo: false
+#| message: false
+#| warning: false
+
+library(tidyverse)
+library(readr)
+library(tidymodels)
+library(tigris)
+library(sf)
+library(leaflet)
+library(basemaps)
+library(ggnewscale)
+```
+
+```{r}
+hennepin_snap_raw<- read.csv("../../data_private/hennepin_county2026_data.csv")
+
+# Name of the file to read in:
+svi_themes_raw <- read.csv("../../data_public/MINNESOTA_ZCTA.csv")
+
+hennepin_snap_raw |> 
+  mutate(CaseZipCode=trimws(CaseZipCode, whitespace = ' '))|>
+  group_by(HashId)|>
+  summarize(n_paper=sum(AppMethod == "Paper",na.rm=TRUE),
+            n_total=sum(!is.na(AppMethod)),
+            zip_code=CaseZipCode[1])-> hennepin_snap
+
+svi_themes <- svi_themes_raw |> 
+  mutate(FIPS = as.character(FIPS))|>
+  filter(RPL_THEME1>=0 )|>
+  filter(RPL_THEME2>=0 )|>
+  filter(RPL_THEME3>=0 )|>
+  filter(RPL_THEME4>=0 )|>
+  filter(EPL_LIMENG>=0 )
+```
+
+```{r}
+hennepin_snap_renewal <- hennepin_snap_raw |> 
+  mutate(CaseZipCode=trimws(CaseZipCode, whitespace = ' '))
+
+all_data_renewal <- inner_join(hennepin_snap_renewal, svi_themes, by = join_by(CaseZipCode == FIPS)) |>
+  mutate(expired = ifelse(StatusDescription %in% c("Renewal Expired", "Renewal Canceled"), 1, 0))
+
+all_data_renewal |>
+  count(StatusDescription, expired)
+```
+
+```{r}
+map_cases <- all_data_renewal |>
+  filter(!StatusDescription %in% c("Manual Renewal in Progress", 
+                                   "Manually Completed by Case Worker in Progress", 
+                                   "Need to Renew")) |>
+  mutate(Race = trimws(Race),
+         race_group = case_when(
+           is.na(Race) | Race == "" ~ NA_character_,
+           Race == "B" ~ "Black",
+           Race == "U" ~ "Unknown",
+           Race == "W" ~ "White"
+         )) |>
+  filter(!is.na(race_group))
+```
+
+```{r}
+renewal_expired_count <- all_data_renewal |>
+  filter(StatusDescription == "Renewal Expired")
+
+renewal_expired_count
+
+total_count <- all_data_renewal |>
+  summarize(total = n())
+total_count
+
+renewal_cancel_count <- all_data_renewal |>
+  filter(StatusDescription == "Renewal Canceled")
+
+renewal_cancel_count
+
+expired_percent <- all_data_renewal |>
+  summarize(expired_percentage = renewal_expired_count/total_count)
+
+canceled_percent <- all_data_renewal |>
+  summarize(cancel_percentage = renewal_cancel_count/total_count)
+```
+
+```{r}
+expired_percent
+
+canceled_percent
+```
+
+```{r}
+ggplot(data = all_data_renewal, aes(
+  x = 
+))
+```
+
+```{r}
+group_baselines <- map_cases |>
+  group_by(race_group) |>
+  summarize(group_base = mean(expired, na.rm = TRUE), .groups = "drop")
+```
+
+```{r}
+renewal_map_data <- map_cases |>
+  group_by(CaseZipCode, race_group) |>
+  summarize(expiry_rate = mean(expired, na.rm = TRUE), n = n(),
+            .groups = "drop") |>
+  left_join(group_baselines, by = "race_group") |>
+  mutate(rate_diff = expiry_rate - group_base)
+```
+
+```{r}
+### checks
+group_baselines
+count(map_cases, Race)
+nrow(map_cases) == sum(renewal_map_data$n)
+```
+
+```{r}
+renewal_map_data |>
+  group_by(race_group) |>
+  summarize(check = weighted.mean(rate_diff, n))
+
+map_cases |>
+  group_by(CaseZipCode) |>
+  summarize(unknown_share = mean(race_group == "Unknown"), n = n()) |>
+  pull(unknown_share) |>
+  summary()
+
+min_n <- 30
+
+gap_data <- renewal_map_data |>
+  filter(race_group %in% c("Black", "White")) |>
+  select(CaseZipCode, race_group, expiry_rate, n) |>
+  pivot_wider(names_from = race_group,
+              values_from = c(expiry_rate, n)) |>
+  mutate(gap_raw = expiry_rate_Black - expiry_rate_White,
+         gap = if_else(pmin(n_Black, n_White) < min_n, NA_real_, gap_raw))
+
+count(renewal_map_data, race_group, thin = n < min_n)
+summary(gap_data$gap)
+
+lim <- ceiling(max(abs(gap_data$gap), na.rm = TRUE) * 100)
+```
+
+```{r}
+options(tigris_use_cache = TRUE)
+
+zcta_sf <- zctas(cb = TRUE, year = 2020) |>
+  filter(GEOID20 %in% gap_data$CaseZipCode)
+
+gap_map_data <- zcta_sf |>
+  left_join(gap_data, by = c("GEOID20" = "CaseZipCode")) |>
+  mutate(hover = paste0(
+    "ZIP: ", GEOID20,
+    "<br>Black: ", scales::percent(expiry_rate_Black, accuracy = 0.1),
+    " (cases = ", n_Black, ")",
+    "<br>White: ", scales::percent(expiry_rate_White, accuracy = 0.1),
+    " (cases = ", n_White, ")",
+    "<br>Gap: ", ifelse(is.na(gap), "not shown (small n)",
+                        paste0(sprintf("%+.1f", gap * 100), " pts"))
+    ))
+```
+## the map
+```{r}
+map_ll <- gap_map_data |>
+  st_transform(4326) |>
+  mutate(gap_pts = pmax(pmin(gap * 100, lim), -lim))
+
+pal <- colorNumeric(
+  palette  = c("skyblue", "cornsilk", "indianred"),
+  domain   = c(-lim, lim),
+  na.color = "lightgrey"
+)
+
+map <- leaflet(map_ll) |>
+  addProviderTiles("OpenStreetMap") |>
+  addPolygons(
+    fillColor   = ~pal(gap_pts),
+    fillOpacity = 0.8,
+    color = "black", weight = 0.7,
+    label = ~lapply(hover, htmltools::HTML),
+    labelOptions = labelOptions(
+    sticky    = TRUE,
+    direction = "right",
+    style = list("font-size" = "12px", "padding" = "4px 8px")
+    ),
+    highlightOptions = highlightOptions(weight = 3, color = "#333",
+                                        bringToFront = TRUE)
+  ) |>
+  addLegend(
+    pal = pal, values = c(-lim, lim), position = "bottomright",
+    title = "Black minus White<br>expiry rate (pts)",
+    labFormat = labelFormat(suffix = " pts")
+  ) |> 
+  addControl(
+    html = paste0(
+      "<div style='font-size:11px; background:rgba(255,255,255,0.75); ",
+      "padding:4px 8px; border-radius:3px; max-width:280px;'>",
+      "Gap in renewal expiry rates, Black vs. White applicants. ",
+      "Gray = fewer than ", min_n, " cases in either group. ",
+      "Unadjusted for insurance type, application method, or sex. ",
+      "56% of cases have 'Unknown' marked as Race, so they are excluded at the moment.",
+      "</div>"
+    ),
+    position = "bottomleft"
+  )
+
+htmlwidgets::saveWidget(map, "race_gap_map.html", selfcontained = TRUE)
+```
+```{=html}
+<iframe src="race_gap_map.html" width="100%" height="80%" style="border:none;"></iframe>
+```
+
+```{r}
+map_gg <- ggplot(gap_map_data) +
+  
+  #basemap
+  basemap_gglayer(gap_map_data, map_service = "osm", map_type = "streets_de") +
+  scale_fill_identity() +
+  new_scale_fill() +
+  
+  geom_sf(aes(fill = gap * 100), color = "black", linewidth = 0.5, alpha = 0.85) +
+  scale_fill_gradient2(
+    low = "deepskyblue", mid = "cornsilk", high = "red",
+    midpoint = 0,
+    limits = c(-lim, lim),
+    na.value = "gray80",
+    labels = scales::label_number(style_positive = "plus", suffix = " pts"),
+    name = "Black minus White\nexpiry rate"
+  ) +
+  coord_sf(crs = sf::st_crs(3857)) +
+  theme_void() +
+  labs(
+    title = "Gap in application renewal expiry rates, Black vs. White applicants",
+    caption = paste0("Gray = fewer than ", min_n, " cases in either group. ",
+                     "Unadjusted for insurance type, application method, or sex."))
+
+map_gg
+```
